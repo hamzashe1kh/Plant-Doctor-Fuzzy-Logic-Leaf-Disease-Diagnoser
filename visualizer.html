@@ -1,0 +1,1278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Plant Doctor — Fuzzy Logic Diagnosis</title>
+
+<!--
+  ============================================================================
+  Plant Doctor — Interactive Fuzzy Logic Visualizer
+  ============================================================================
+  A self-contained, zero-dependency browser port of the Mamdani FIS defined
+  in plant_doctor.py. All logic runs client-side in JavaScript — no server
+  or build step required. Just open in any modern browser.
+
+  File structure:
+    [HEAD]   Google Fonts import + all CSS styling
+    [BODY]   HTML layout (header, left panel, right panel)
+    [SCRIPT] Fuzzy logic engine + chart renderer + UI controller
+
+  Fuzzy logic pipeline mirrored from scikit-fuzzy:
+    1. trimf()        — triangular membership function helper
+    2. MF{}           — low/medium/high sets for inputs (automf equivalent)
+    3. DISEASES[]     — output triangular MF regions (0–100 scale)
+    4. RULES[]        — 25 Mamdani rules (AND = min)
+    5. computeFIS()   — full inference: fuzzify → fire → clip → aggregate → centroid
+    6. runDiagnosis() — reads slider values, runs FIS, updates all UI components
+  ============================================================================
+-->
+
+<link
+  href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;700;900&family=DM+Mono:wght@300;400;500&family=DM+Sans:wght@300;400;500&display=swap"
+  rel="stylesheet"
+/>
+
+<style>
+/* ============================================================
+   CSS CUSTOM PROPERTIES — single source of truth for all colours
+   ============================================================ */
+:root {
+  --bg:        #0b110d;   /* page background — near-black green  */
+  --surface:   #111a13;   /* raised surface                       */
+  --card:      #162019;   /* card background                      */
+  --border:    #243328;   /* subtle borders                       */
+  --green:     #4eca6e;   /* primary accent — bright leaf green   */
+  --green-dim: #2a8045;   /* muted accent for gradients           */
+  --amber:     #e8b84b;   /* secondary accent — score marker      */
+  --rust:      #c85c3a;   /* tertiary — fire/error states         */
+  --text:      #d9ead6;   /* body text                            */
+  --muted:     #6b8a6e;   /* secondary text / labels              */
+  --white:     #f0f7ee;   /* headings                             */
+
+  /* Thumb dimensions — used in multiple places for consistency */
+  --thumb-size: 18px;
+}
+
+/* ============================================================
+   RESET & BASE
+   ============================================================ */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'DM Sans', sans-serif;
+  font-weight: 300;
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+/* Subtle grain texture overlay — purely decorative */
+body::before {
+  content: '';
+  position: fixed; inset: 0;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* ============================================================
+   HEADER
+   ============================================================ */
+header {
+  position: relative;
+  padding: 3rem 2rem 2rem;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: flex-end;
+  gap: 2rem;
+  overflow: hidden;
+}
+/* Radial glow in top-right corner */
+header::after {
+  content: '';
+  position: absolute;
+  top: -60px; right: -60px;
+  width: 320px; height: 320px;
+  background: radial-gradient(circle, rgba(78,202,110,0.08) 0%, transparent 70%);
+  pointer-events: none;
+}
+.logo-mark {
+  width: 56px; height: 56px;
+  background: var(--green);
+  border-radius: 50%;
+  display: grid; place-items: center;
+  flex-shrink: 0;
+  box-shadow: 0 0 30px rgba(78,202,110,0.25);
+}
+.logo-mark svg { width: 28px; height: 28px; }
+.header-text h1 {
+  font-family: 'Playfair Display', serif;
+  font-size: clamp(1.8rem, 4vw, 2.8rem);
+  font-weight: 900;
+  color: var(--white);
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+.header-text p {
+  margin-top: 0.4rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+  font-family: 'DM Mono', monospace;
+}
+.badge {
+  margin-left: auto;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.7rem;
+  color: var(--green);
+  border: 1px solid var(--green-dim);
+  padding: 0.3rem 0.75rem;
+  border-radius: 99px;
+  white-space: nowrap;
+  align-self: center;
+  letter-spacing: 0.05em;
+}
+
+/* ============================================================
+   TWO-COLUMN LAYOUT
+   ============================================================ */
+.layout {
+  position: relative;
+  display: grid;
+  grid-template-columns: 400px 1fr;   /* fixed left panel + fluid right */
+  min-height: calc(100vh - 120px);
+}
+
+/* ============================================================
+   LEFT PANEL — symptom inputs
+   ============================================================ */
+.panel-left {
+  border-right: 1px solid var(--border);
+  padding: 2rem 1.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.section-label {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.65rem;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+  text-transform: uppercase;
+  margin-bottom: 0.5rem;
+}
+
+/* ── Individual symptom row ── */
+.symptom-row {
+  padding: 1rem 0;
+  border-bottom: 1px solid rgba(36,51,40,0.6);
+}
+.symptom-row:last-of-type { border-bottom: none; }
+
+.symptom-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 0.6rem;
+}
+.symptom-name {
+  font-size: 0.95rem;
+  font-weight: 500;
+  color: var(--white);
+}
+.symptom-desc {
+  font-size: 0.7rem;
+  color: var(--muted);
+  margin-top: 0.15rem;
+}
+/* Live numeric readout next to the symptom name */
+.symptom-val {
+  font-family: 'DM Mono', monospace;
+  font-size: 1.1rem;
+  font-weight: 500;
+  color: var(--green);
+  min-width: 1.5ch;
+  text-align: right;
+  line-height: 1;
+}
+
+/* ── Slider component ──────────────────────────────────────
+   Architecture:
+     .slider-wrap     — relative container that stacks track + input
+     .slider-track    — the visible coloured bar (background + fill)
+     .slider-fill     — the active (left) portion, updated via JS
+     input[type=range]— transparent but full-size, sits on top for
+                        native browser hit-testing and accessibility
+   The thumb is rendered via CSS pseudo-elements on the range input
+   itself, giving us a custom styled handle with hover/active states.
+   ─────────────────────────────────────────────────────────── */
+.slider-wrap {
+  position: relative;
+  height: 36px;           /* tall enough to catch the thumb */
+  display: flex;
+  align-items: center;
+}
+.slider-track {
+  position: absolute;
+  left: 0; right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 5px;
+  background: var(--border);
+  border-radius: 3px;
+  pointer-events: none;   /* pass mouse events through to the <input> */
+}
+.slider-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--green-dim), var(--green));
+  border-radius: 3px;
+  transition: width 0.07s linear;   /* snappy live feedback */
+}
+
+/* ── Range input — transparent body, styled thumb ── */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  position: absolute;
+  left: 0; right: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;   /* track hidden — .slider-track is shown instead */
+  cursor: pointer;
+  margin: 0;
+  padding: 0;
+  outline: none;
+}
+
+/* WebKit / Blink (Chrome, Edge, Safari) thumb */
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  border-radius: 50%;
+  background: var(--green);
+  border: 3px solid var(--bg);          /* dark ring creates a "floating" effect */
+  box-shadow: 0 0 0 1px var(--green-dim), 0 2px 8px rgba(78,202,110,0.4);
+  cursor: pointer;
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+input[type="range"]::-webkit-slider-thumb:hover {
+  transform: scale(1.2);
+  box-shadow: 0 0 0 1px var(--green), 0 4px 16px rgba(78,202,110,0.55);
+}
+input[type="range"]:active::-webkit-slider-thumb {
+  transform: scale(1.05);
+  box-shadow: 0 0 0 3px rgba(78,202,110,0.2), 0 2px 8px rgba(78,202,110,0.4);
+}
+
+/* Firefox thumb */
+input[type="range"]::-moz-range-thumb {
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  border-radius: 50%;
+  background: var(--green);
+  border: 3px solid var(--bg);
+  box-shadow: 0 0 0 1px var(--green-dim), 0 2px 8px rgba(78,202,110,0.4);
+  cursor: pointer;
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+input[type="range"]::-moz-range-thumb:hover {
+  transform: scale(1.2);
+}
+
+/* Firefox removes the default track tint */
+input[type="range"]::-moz-range-track {
+  background: transparent;
+  height: 5px;
+}
+
+/* Scale labels: None · Mild · Moderate · Severe */
+.severity-tags {
+  display: flex;
+  justify-content: space-between;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.58rem;
+  color: var(--muted);
+  margin-top: 0.3rem;
+  opacity: 0.7;
+}
+
+/* ── Diagnose button ── */
+.btn-diagnose {
+  margin-top: 1.5rem;
+  padding: 1rem 1.5rem;
+  background: var(--green);
+  color: #0b110d;
+  border: none;
+  border-radius: 8px;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.85rem;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  text-transform: uppercase;
+  transition: transform 0.2s, box-shadow 0.2s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  width: 100%;
+}
+.btn-diagnose:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(78,202,110,0.35);
+}
+.btn-diagnose:active {
+  transform: translateY(0);
+}
+.btn-diagnose.loading {
+  opacity: 0.65;
+  pointer-events: none;
+}
+
+.source-note {
+  margin-top: 1rem;
+  font-size: 0.68rem;
+  color: var(--muted);
+  text-align: center;
+  font-family: 'DM Mono', monospace;
+}
+
+/* ============================================================
+   RIGHT PANEL — results, chart, rule activations
+   ============================================================ */
+.panel-right {
+  padding: 2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.75rem;
+}
+
+/* ── Result card ── */
+.result-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 2rem;
+  position: relative;
+  overflow: hidden;
+  transition: border-color 0.4s;
+}
+/* Green accent bar on top — appears after first diagnosis */
+.result-card::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--green-dim), var(--green));
+  opacity: 0;
+  transition: opacity 0.4s;
+}
+.result-card.active::before { opacity: 1; }
+.result-card.active { border-color: rgba(78,202,110,0.2); }
+
+/* Idle placeholder — shown before first run */
+.result-idle {
+  text-align: center;
+  padding: 2.5rem 0;
+  color: var(--muted);
+}
+.result-idle svg { margin-bottom: 1rem; opacity: 0.25; }
+.result-idle p { font-family: 'DM Mono', monospace; font-size: 0.78rem; line-height: 1.7; }
+.result-idle.hidden { display: none; }
+
+/* Result content — hidden until first run */
+.result-content { display: none; }
+.result-content.visible {
+  display: block;
+  animation: fadeUp 0.35s ease forwards;
+}
+
+.result-score-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 2rem;
+  flex-wrap: wrap;
+}
+.result-disease-name {
+  font-family: 'Playfair Display', serif;
+  font-size: 2.2rem;
+  font-weight: 700;
+  color: var(--white);
+  line-height: 1.1;
+  margin-top: 0.3rem;
+}
+.result-label {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.62rem;
+  color: var(--muted);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.score-box {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.9rem 1.25rem;
+  text-align: right;
+  flex-shrink: 0;
+}
+.score-number {
+  font-family: 'DM Mono', monospace;
+  font-size: 1.9rem;
+  font-weight: 500;
+  color: var(--green);
+}
+
+/* Confidence bar */
+.confidence-row {
+  margin-top: 1.2rem;
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+}
+.confidence-label {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.62rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.confidence-bar-bg {
+  flex: 1;
+  height: 5px;
+  background: var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.confidence-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--green-dim), var(--green));
+  border-radius: 3px;
+  width: 0%;
+  transition: width 0.65s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.confidence-pct {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.75rem;
+  color: var(--green);
+  min-width: 3ch;
+  text-align: right;
+}
+
+/* Disease description paragraph */
+.result-desc {
+  margin-top: 1.2rem;
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.82rem;
+  color: var(--muted);
+  line-height: 1.75;
+}
+
+/* ── Aggregated output chart ── */
+.chart-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.75rem;
+}
+.chart-title {
+  font-family: 'DM Mono', monospace;
+  font-size: 0.68rem;
+  color: var(--muted);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  margin-bottom: 1.25rem;
+}
+#diseaseChart {
+  width: 100%;
+  height: 180px;
+  display: block;
+}
+
+/* ── Rule activation chips ── */
+.rules-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1.75rem;
+}
+.rules-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  gap: 0.45rem;
+  margin-top: 0.75rem;
+}
+/* Each chip shows a rule label + its firing strength */
+.rule-chip {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.4rem 0.65rem;
+  font-family: 'DM Mono', monospace;
+  font-size: 0.6rem;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
+}
+/* Highlight chips where the rule actually fired */
+.rule-chip.fired {
+  border-color: rgba(78,202,110,0.3);
+  background: rgba(78,202,110,0.05);
+  color: var(--text);
+}
+.rule-chip.fired .rule-strength { color: var(--green); }
+.rule-strength { color: var(--muted); }
+
+/* ============================================================
+   ANIMATIONS
+   ============================================================ */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(78,202,110,0.45); }
+  70%  { box-shadow: 0 0 0 12px rgba(78,202,110,0); }
+  100% { box-shadow: 0 0 0 0 rgba(78,202,110,0); }
+}
+
+/* ============================================================
+   RESPONSIVE — stack columns on narrow screens
+   ============================================================ */
+@media (max-width: 800px) {
+  .layout { grid-template-columns: 1fr; }
+  .panel-left { border-right: none; border-bottom: 1px solid var(--border); }
+  .badge { display: none; }
+}
+</style>
+</head>
+<body>
+
+<!-- ============================================================
+     HEADER
+     ============================================================ -->
+<header>
+  <div class="logo-mark">
+    <!-- Leaf / plant icon (SVG inline — no external asset needed) -->
+    <svg viewBox="0 0 24 24" fill="none" stroke="#0b110d" stroke-width="2.2"
+         stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 22V12M12 12C12 7 8 3 3 3c0 5 3.5 9 9 9M12 12c0-5 4-9 9-9-1 5-4.5 9-9 9"/>
+    </svg>
+  </div>
+  <div class="header-text">
+    <h1>Plant Doctor</h1>
+    <p>fuzzy-logic-based leaf disease diagnosis · mamdani fis · 25-rule knowledge base</p>
+  </div>
+  <span class="badge">7 Disease Classes</span>
+</header>
+
+<!-- ============================================================
+     MAIN LAYOUT
+     ============================================================ -->
+<div class="layout">
+
+  <!-- ── LEFT PANEL: Symptom Input ── -->
+  <div class="panel-left">
+
+    <div>
+      <div class="section-label">Symptom Severity Input</div>
+      <p style="font-size:0.78rem; color:var(--muted); line-height:1.65;">
+        Rate each observed symptom from
+        <strong style="color:var(--text)">0</strong> (absent) to
+        <strong style="color:var(--text)">10</strong> (severe), then press
+        <em>Run Diagnosis</em>.
+      </p>
+    </div>
+
+    <!--
+      Sliders are injected here by buildSliders() in JS.
+      Each slider block contains:
+        - symptom name + live numeric value
+        - .slider-wrap > .slider-track > .slider-fill  (styled track)
+        - input[type=range]                             (interactive thumb)
+        - .severity-tags                                (None/Mild/Moderate/Severe)
+    -->
+    <div id="sliders"></div>
+
+    <div style="height:1px; background:var(--border); margin:0.5rem 0;"></div>
+
+    <!-- Diagnose button -->
+    <button class="btn-diagnose" id="diagBtn" onclick="runDiagnosis()">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+           stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="8"/>
+        <path d="m21 21-4.35-4.35"/>
+      </svg>
+      Run Diagnosis
+    </button>
+
+    <p class="source-note">
+      Knowledge base: Jain et al. (2019) · scikit-fuzzy port
+    </p>
+
+  </div><!-- /panel-left -->
+
+  <!-- ── RIGHT PANEL: Results ── -->
+  <div class="panel-right">
+
+    <!-- Diagnosis result card -->
+    <div class="result-card" id="resultCard">
+
+      <!-- Shown before the first run -->
+      <div class="result-idle" id="resultIdle">
+        <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4">
+          <path d="M12 22V12M12 12C12 7 8 3 3 3c0 5 3.5 9 9 9M12 12c0-5 4-9 9-9-1 5-4.5 9-9 9"/>
+        </svg>
+        <p>Adjust the sliders to rate<br/>each symptom, then press<br/>
+          <strong style="color:var(--text)">Run Diagnosis</strong>.</p>
+      </div>
+
+      <!-- Shown after first run — populated by JS -->
+      <div class="result-content" id="resultContent">
+        <div class="result-score-row">
+          <div>
+            <div class="result-label">Most Likely Diagnosis</div>
+            <div class="result-disease-name" id="diseaseName">—</div>
+          </div>
+          <div class="score-box">
+            <div class="result-label">Diagnostic Score</div>
+            <div class="score-number" id="scoreNum">—</div>
+          </div>
+        </div>
+        <div class="confidence-row">
+          <span class="confidence-label">Confidence</span>
+          <div class="confidence-bar-bg">
+            <div class="confidence-bar-fill" id="confBar"></div>
+          </div>
+          <span class="confidence-pct" id="confPct">—</span>
+        </div>
+        <div class="result-desc" id="diseaseDesc">—</div>
+      </div>
+
+    </div><!-- /result-card -->
+
+    <!-- Aggregated fuzzy output chart (Canvas) -->
+    <div class="chart-card">
+      <div class="chart-title">Aggregated Fuzzy Output — Disease Scale (0–100)</div>
+      <canvas id="diseaseChart"></canvas>
+    </div>
+
+    <!-- Rule activation strength chips -->
+    <div class="rules-card">
+      <div class="section-label">Rule Firing Strengths</div>
+      <div class="rules-grid" id="rulesGrid"></div>
+    </div>
+
+  </div><!-- /panel-right -->
+
+</div><!-- /layout -->
+
+
+<!-- ============================================================
+     JAVASCRIPT — Fuzzy Logic Engine + UI Controller
+     ============================================================ -->
+<script>
+
+// ============================================================
+// 1. SYMPTOM DEFINITIONS
+//    Used to build the slider UI. Order must match the inputs
+//    array fed to computeFIS(): [spot, disco, lesion, coat, wilt]
+// ============================================================
+const SYMPTOMS = [
+  {
+    id: 'spotting',
+    name: 'Spotting',
+    desc: 'Severity of spots on leaves (any colour)'
+  },
+  {
+    id: 'discoloration',
+    name: 'Discoloration',
+    desc: 'Yellowing, browning, or other unnatural colour change'
+  },
+  {
+    id: 'lesions',
+    name: 'Lesions',
+    desc: 'Distinct patches — circular, angular, or irregular'
+  },
+  {
+    id: 'coating',
+    name: 'Coating',
+    desc: 'Powdery, dusty, or downy substance on leaf surface'
+  },
+  {
+    id: 'wilting',
+    name: 'Wilting',
+    desc: 'Drooping, loss of rigidity, or scorched appearance'
+  }
+];
+
+// Live values — updated on every slider move, read by computeFIS()
+const values = [0, 0, 0, 0, 0];
+
+
+// ============================================================
+// 2. FUZZY MEMBERSHIP FUNCTIONS
+// ============================================================
+
+/**
+ * Triangular membership function.
+ * Returns the degree of membership of x in the triangle (a, b, c).
+ *   a = start of ramp-up  (membership = 0)
+ *   b = peak              (membership = 1)
+ *   c = end of ramp-down  (membership = 0)
+ */
+function trimf(x, a, b, c) {
+  if (x <= a || x >= c) return 0;
+  if (x <= b) return (x - a) / (b - a);
+  return (c - x) / (c - b);
+}
+
+/**
+ * Three-level input MFs — mirrors scikit-fuzzy automf(names=['low','medium','high'])
+ * on the universe [0, 10]:
+ *   low    = trimf(x,  0,  0,  5)
+ *   medium = trimf(x,  0,  5, 10)
+ *   high   = trimf(x,  5, 10, 10)
+ */
+const MF = {
+  low:    x => trimf(x, -0.001,  0, 5),   // small epsilon so x=0 gives μ=1
+  medium: x => trimf(x,  0,     5, 10),
+  high:   x => trimf(x,  5,    10, 10.001) // epsilon so x=10 gives μ=1
+};
+
+
+// ============================================================
+// 3. DISEASE OUTPUT MF REGIONS (0–100 scale)
+//    Each disease occupies a triangular peak.  The centroid of
+//    the aggregated output is compared against these to label
+//    the final diagnosis.
+// ============================================================
+const DISEASES = [
+  { name: 'Downy Mildew',   mf: x => trimf(x,  0, 10, 20), peak: 10  },
+  { name: 'Fire Blight',    mf: x => trimf(x, 15, 25, 35), peak: 25  },
+  { name: 'Leaf Blight',    mf: x => trimf(x, 30, 40, 50), peak: 40  },
+  { name: 'Early Blight',   mf: x => trimf(x, 45, 55, 65), peak: 55  },
+  { name: 'Late Blight',    mf: x => trimf(x, 60, 70, 80), peak: 70  },
+  { name: 'Leaf Rust',      mf: x => trimf(x, 75, 85, 95), peak: 85  },
+  { name: 'Powdery Mildew', mf: x => trimf(x, 90, 95,100), peak: 95  }
+];
+
+// Accent colours for disease regions in the chart
+const DISEASE_COLORS = {
+  'Downy Mildew':   '#6bcff6',
+  'Fire Blight':    '#e8604a',
+  'Leaf Blight':    '#c89a3a',
+  'Early Blight':   '#d4754a',
+  'Late Blight':    '#8fcf8a',
+  'Leaf Rust':      '#e8b84b',
+  'Powdery Mildew': '#c7a7e0'
+};
+
+// Short descriptions shown in the result card after diagnosis
+const DISEASE_DESCS = {
+  'Downy Mildew':
+    'Causes pale yellow patches and grey/beige downy tufts on leaf undersides. ' +
+    'Common in humid conditions with angular yellowish lesions. ' +
+    'Source: Jain et al. (2019), Table 1.',
+  'Fire Blight':
+    'Bacterial disease causing a "scorched" appearance. Leaves turn yellow-brown ' +
+    'and the plant progressively dies. Common in apples and pears; spreads quickly ' +
+    'in warm, humid weather.',
+  'Leaf Blight':
+    'Brownish circular spots expand into dark-brown patches (lesions). Tips and ' +
+    'margins turn chlorotic (yellow). Caused by several fungal pathogens on a wide ' +
+    'range of host plants.',
+  'Early Blight':
+    'Fungal disease forming small brown spots that develop into concentric ' +
+    '"bullseye" ring lesions. Common on tomatoes and potatoes; begins at lower, ' +
+    'older leaves and progresses upward.',
+  'Late Blight':
+    'Pale/grey-green spots that enlarge into water-soaked necrotic lesions. ' +
+    'Thrives in cool, wet weather. Famous for causing the Irish Potato Famine ' +
+    '(caused by Phytophthora infestans).',
+  'Leaf Rust':
+    'Orange-to-rusty-red pustules (spore masses) erupt on leaf surfaces. ' +
+    'Gall rust begins as local swelling (tumefaction). Caused by Puccinia spp. ' +
+    'and related obligate biotrophic fungi.',
+  'Powdery Mildew':
+    'Easily recognised by a dusty white-to-grey powdery mycelial coating on ' +
+    'leaf surfaces. Thrives in warm days and cool nights. Unlike most fungi, ' +
+    'it does not require wet conditions to spread.'
+};
+
+
+// ============================================================
+// 4. RULE BASE
+//    25 Mamdani rules extracted from Jain et al. (2019).
+//    Each rule specifies:
+//      conds: array of [symptomIndex, 'low'|'medium'|'high']
+//             (AND operator = min across all conditions)
+//      d:     index into DISEASES[]
+//      label: display label for the rule chip
+//
+//    Symptom index map:
+//      0 = spotting, 1 = discoloration, 2 = lesions,
+//      3 = coating,  4 = wilting
+// ============================================================
+const RULES = [
+  // ── Downy Mildew ──────────────────────────────────────────
+  { conds: [[1,'high'],  [3,'low']],              d: 0, label: 'R1'  }, // high disco, low coating
+  { conds: [[3,'high'],  [1,'medium']],           d: 0, label: 'R8'  }, // downy tufts + yellow patches
+  { conds: [[2,'medium'],[1,'medium']],           d: 0, label: 'R9'  }, // angular yellowish lesions
+  { conds: [[2,'medium'],[1,'high']],             d: 0, label: 'R16' }, // stronger version of R9
+
+  // ── Fire Blight ───────────────────────────────────────────
+  { conds: [[1,'high'],  [4,'high']],             d: 1, label: 'R2'  }, // yellowing + dying
+  { conds: [[4,'high'],  [2,'low']],              d: 1, label: 'R7'  }, // scorched, no lesions yet
+  { conds: [[4,'high']],                          d: 1, label: 'R12' }, // severe wilting alone
+  { conds: [[4,'medium'],[1,'high']],             d: 1, label: 'R14' }, // intense disco, not yet wilted
+  { conds: [[4,'high'],  [1,'medium']],           d: 1, label: 'R22' }, // dying with moderate disco
+
+  // ── Leaf Blight ───────────────────────────────────────────
+  { conds: [[0,'high'],  [2,'medium']],           d: 2, label: 'R3'  }, // spots → patches
+  { conds: [[2,'high'],  [1,'low']],              d: 2, label: 'R5'  }, // localised dark patches
+  { conds: [[0,'high'],  [2,'medium']],           d: 2, label: 'R11' }, // reinforces R3
+  { conds: [[0,'medium'],[1,'medium']],           d: 2, label: 'R19' }, // chlorotic margins
+  { conds: [[2,'high'],  [0,'medium']],           d: 2, label: 'R20' }, // large patches dominant
+
+  // ── Early Blight ──────────────────────────────────────────
+  { conds: [[0,'medium'],[2,'high']],             d: 3, label: 'R4'  }, // bullseye lesions
+  { conds: [[2,'high'],  [0,'high']],             d: 3, label: 'R15' }, // severe — spots + rings
+  { conds: [[0,'high'],  [2,'low']],              d: 3, label: 'R21' }, // early onset spots
+
+  // ── Late Blight ───────────────────────────────────────────
+  { conds: [[1,'medium'],[2,'low']],              d: 4, label: 'R6'  }, // pale-green spots, no lesions yet
+
+  // ── Leaf Rust ─────────────────────────────────────────────
+  { conds: [[2,'high'],  [4,'low']],              d: 5, label: 'R10' }, // gall rust swelling
+  { conds: [[0,'high'],  [2,'low']],              d: 5, label: 'R13' }, // initial white raised spots
+  { conds: [[3,'medium'],[0,'high']],             d: 5, label: 'R17' }, // spore-textured pustules
+  { conds: [[3,'high'],  [0,'high']],             d: 5, label: 'R23' }, // red-orange spore masses
+  { conds: [[0,'high'],  [1,'high']],             d: 5, label: 'R24' }, // yellow-black-brown spots
+
+  // ── Powdery Mildew ────────────────────────────────────────
+  { conds: [[0,'medium'],[3,'high']],             d: 6, label: 'R18' }, // patchy dusty coating
+  { conds: [[3,'high']],                          d: 6, label: 'R25' }  // defining: high coating alone
+];
+
+
+// ============================================================
+// 5. FUZZY INFERENCE ENGINE
+//    Replicates the scikit-fuzzy Mamdani pipeline in pure JS.
+// ============================================================
+
+/**
+ * Run the full Mamdani FIS on the provided input values.
+ *
+ * @param  {number[]} inputs  [spotting, discoloration, lesions, coating, wilting]
+ * @returns {object}  { crisp, aggOutput, bestD, bestV, ruleStrengths }
+ *   crisp         — defuzzified centroid score (0–100)
+ *   aggOutput     — Float32Array[101], the aggregated output MF
+ *   bestD         — index of the most likely disease
+ *   bestV         — membership value of bestD at the crisp score
+ *   ruleStrengths — firing strength for each rule (same order as RULES[])
+ */
+function computeFIS(inputs) {
+
+  // Aggregated output buffer — one membership value per point on 0..100
+  const aggOutput = new Float32Array(101).fill(0);
+  const ruleStrengths = [];
+
+  for (const rule of RULES) {
+    // ── Step A: Evaluate antecedents (AND = min) ──
+    let strength = 1;
+    for (const [idx, level] of rule.conds) {
+      const mu = MF[level](inputs[idx]);
+      if (mu < strength) strength = mu;
+    }
+    ruleStrengths.push(strength);
+
+    if (strength <= 0) continue; // rule did not fire — skip implication
+
+    // ── Step B: Implication (clip disease MF at firing strength) ──
+    //           and Step C: Aggregation (max with existing output)
+    const d = DISEASES[rule.d];
+    for (let x = 0; x <= 100; x++) {
+      const clipped = Math.min(d.mf(x), strength); // min-clip
+      if (clipped > aggOutput[x]) aggOutput[x] = clipped; // max-aggregate
+    }
+  }
+
+  // ── Step D: Defuzzification — centroid (centre of gravity) ──
+  let numerator = 0;
+  let denominator = 0;
+  for (let x = 0; x <= 100; x++) {
+    numerator   += x * aggOutput[x];
+    denominator += aggOutput[x];
+  }
+  const crisp = denominator > 0 ? numerator / denominator : 50;
+
+  // ── Identify most likely disease at the crisp score ──
+  let bestD = 0;
+  let bestV = 0;
+  for (let i = 0; i < DISEASES.length; i++) {
+    const v = DISEASES[i].mf(crisp);
+    if (v > bestV) { bestV = v; bestD = i; }
+  }
+
+  return { crisp, aggOutput, bestD, bestV, ruleStrengths };
+}
+
+
+// ============================================================
+// 6. SLIDER UI BUILDER
+// ============================================================
+
+/**
+ * Inject a styled slider row for each symptom into #sliders.
+ * Each slider:
+ *   1. Shows the symptom name + current value on the right
+ *   2. Has a .slider-track with an animated .slider-fill
+ *   3. Overlays a transparent input[type=range] for native interaction
+ *   4. Has None / Mild / Moderate / Severe labels underneath
+ */
+function buildSliders() {
+  const container = document.getElementById('sliders');
+
+  SYMPTOMS.forEach((s, i) => {
+    const html = `
+      <div class="symptom-row">
+
+        <!-- Header row: name (left) + live value (right) -->
+        <div class="symptom-header">
+          <div>
+            <div class="symptom-name">${s.name}</div>
+            <div class="symptom-desc">${s.desc}</div>
+          </div>
+          <div class="symptom-val" id="val-${i}">0</div>
+        </div>
+
+        <!-- Slider: track + fill + invisible range input on top -->
+        <div class="slider-wrap">
+          <div class="slider-track">
+            <div class="slider-fill" id="fill-${i}"></div>
+          </div>
+          <input
+            type="range"
+            min="0" max="10" step="1" value="0"
+            aria-label="${s.name} severity"
+            oninput="updateSlider(${i}, this.value)"
+          />
+        </div>
+
+        <!-- Qualitative labels under the track -->
+        <div class="severity-tags">
+          <span>None</span>
+          <span>Mild</span>
+          <span>Moderate</span>
+          <span>Severe</span>
+        </div>
+
+      </div>`;
+    container.innerHTML += html;
+  });
+}
+
+/**
+ * Called on every slider oninput event.
+ * Updates the live value display and the visual fill width.
+ *
+ * @param {number} i     Symptom index (0–4)
+ * @param {string} rawV  New slider value as string
+ */
+function updateSlider(i, rawV) {
+  const v = parseFloat(rawV);
+  values[i] = v;
+  document.getElementById('val-' + i).textContent = rawV;
+  // Fill width is proportional to value (0–10 → 0%–100%)
+  document.getElementById('fill-' + i).style.width = (v / 10 * 100) + '%';
+}
+
+
+// ============================================================
+// 7. CANVAS CHART RENDERER
+// ============================================================
+
+let chartCanvas, chartCtx;
+
+/** Set up the Canvas element with DPR-aware sizing. */
+function initChart() {
+  chartCanvas = document.getElementById('diseaseChart');
+  chartCtx    = chartCanvas.getContext('2d');
+  resizeChart();
+  drawChart(null, null); // draw the empty grid on load
+}
+
+/** Re-scale the canvas on window resize to avoid blur on HiDPI screens. */
+function resizeChart() {
+  const dpr = window.devicePixelRatio || 1;
+  const W = chartCanvas.offsetWidth;
+  const H = chartCanvas.offsetHeight;
+  chartCanvas.width  = W * dpr;
+  chartCanvas.height = H * dpr;
+  chartCtx.scale(dpr, dpr);
+}
+
+/**
+ * Draw the full chart:
+ *  - Grid lines
+ *  - Coloured disease region backgrounds
+ *  - Baseline disease MF outlines (dim)
+ *  - Aggregated output (filled area, if available)
+ *  - Crisp score vertical marker
+ *  - Axis labels
+ *
+ * @param {Float32Array|null} aggOutput  Aggregated MF (null = blank chart)
+ * @param {number|null}       crisp      Defuzzified score
+ */
+function drawChart(aggOutput, crisp) {
+  const W = chartCanvas.offsetWidth;
+  const H = chartCanvas.offsetHeight;
+  const PAD = { l: 42, r: 16, t: 20, b: 28 };
+  const cW = W - PAD.l - PAD.r;  // chart width
+  const cH = H - PAD.t - PAD.b;  // chart height
+
+  // Helper: disease-scale x → canvas pixel x
+  const px = x => PAD.l + (x / 100) * cW;
+  // Helper: membership y (0–1) → canvas pixel y
+  const py = y => PAD.t + cH - y * cH;
+
+  chartCtx.clearRect(0, 0, W, H);
+
+  // ── Horizontal grid lines ──
+  chartCtx.strokeStyle = 'rgba(36,51,40,0.7)';
+  chartCtx.lineWidth = 1;
+  for (let g = 0; g <= 4; g++) {
+    const y = PAD.t + (g / 4) * cH;
+    chartCtx.beginPath();
+    chartCtx.moveTo(PAD.l, y);
+    chartCtx.lineTo(PAD.l + cW, y);
+    chartCtx.stroke();
+  }
+
+  // ── Disease region background fills ──
+  DISEASES.forEach(d => {
+    const col = DISEASE_COLORS[d.name];
+    const r = parseInt(col.slice(1,3),16);
+    const g = parseInt(col.slice(3,5),16);
+    const b = parseInt(col.slice(5,7),16);
+
+    chartCtx.fillStyle = `rgba(${r},${g},${b},0.05)`;
+    // Fill the region under this disease's MF
+    chartCtx.beginPath();
+    chartCtx.moveTo(px(0), py(0));
+    for (let x = 0; x <= 100; x++) {
+      const v = d.mf(x);
+      chartCtx.lineTo(px(x), py(v));
+    }
+    chartCtx.lineTo(px(100), py(0));
+    chartCtx.closePath();
+    chartCtx.fill();
+  });
+
+  // ── Disease region name labels (top of MF peak) ──
+  chartCtx.textAlign = 'center';
+  chartCtx.font = '7.5px DM Mono, monospace';
+  DISEASES.forEach(d => {
+    chartCtx.fillStyle = DISEASE_COLORS[d.name] + '99';
+    chartCtx.fillText(d.name.split(' ')[0], px(d.peak), PAD.t + 11);
+  });
+
+  if (aggOutput) {
+    // ── Baseline disease MF outlines (dim dashed) ──
+    DISEASES.forEach(d => {
+      chartCtx.beginPath();
+      chartCtx.strokeStyle = DISEASE_COLORS[d.name] + '50';
+      chartCtx.lineWidth = 1;
+      chartCtx.setLineDash([3, 3]);
+      for (let x = 0; x <= 100; x++) {
+        x === 0
+          ? chartCtx.moveTo(px(x), py(d.mf(x)))
+          : chartCtx.lineTo(px(x), py(d.mf(x)));
+      }
+      chartCtx.stroke();
+      chartCtx.setLineDash([]);
+    });
+
+    // ── Aggregated output — filled area ──
+    chartCtx.beginPath();
+    chartCtx.moveTo(px(0), py(0));
+    for (let x = 0; x <= 100; x++) chartCtx.lineTo(px(x), py(aggOutput[x]));
+    chartCtx.lineTo(px(100), py(0));
+    chartCtx.closePath();
+    chartCtx.fillStyle = 'rgba(78,202,110,0.12)';
+    chartCtx.fill();
+
+    // ── Aggregated output — stroke outline ──
+    chartCtx.beginPath();
+    for (let x = 0; x <= 100; x++) {
+      x === 0
+        ? chartCtx.moveTo(px(x), py(aggOutput[x]))
+        : chartCtx.lineTo(px(x), py(aggOutput[x]));
+    }
+    chartCtx.strokeStyle = 'rgba(78,202,110,0.8)';
+    chartCtx.lineWidth = 2;
+    chartCtx.stroke();
+
+    // ── Crisp score vertical marker ──
+    if (crisp !== null) {
+      const cpx = px(crisp);
+      chartCtx.beginPath();
+      chartCtx.setLineDash([5, 4]);
+      chartCtx.strokeStyle = '#e8b84b';
+      chartCtx.lineWidth = 2;
+      chartCtx.moveTo(cpx, PAD.t);
+      chartCtx.lineTo(cpx, PAD.t + cH);
+      chartCtx.stroke();
+      chartCtx.setLineDash([]);
+
+      // Score label below the x-axis
+      chartCtx.fillStyle = '#e8b84b';
+      chartCtx.font = 'bold 9px DM Mono, monospace';
+      chartCtx.textAlign = 'center';
+      chartCtx.fillText(crisp.toFixed(1), cpx, PAD.t + cH + 18);
+    }
+  }
+
+  // ── X-axis baseline ──
+  chartCtx.beginPath();
+  chartCtx.strokeStyle = 'rgba(107,138,110,0.35)';
+  chartCtx.lineWidth = 1;
+  chartCtx.moveTo(PAD.l, PAD.t + cH);
+  chartCtx.lineTo(PAD.l + cW, PAD.t + cH);
+  chartCtx.stroke();
+
+  // ── X-axis tick labels ──
+  chartCtx.fillStyle = 'rgba(107,138,110,0.55)';
+  chartCtx.font = '9px DM Mono, monospace';
+  chartCtx.textAlign = 'center';
+  [0, 20, 40, 60, 80, 100].forEach(v => {
+    chartCtx.fillText(v, px(v), PAD.t + cH + 18);
+  });
+
+  // ── Y-axis μ label ──
+  chartCtx.save();
+  chartCtx.translate(12, PAD.t + cH / 2);
+  chartCtx.rotate(-Math.PI / 2);
+  chartCtx.fillStyle = 'rgba(107,138,110,0.45)';
+  chartCtx.font = '9px DM Mono, monospace';
+  chartCtx.textAlign = 'center';
+  chartCtx.fillText('μ', 0, 0);
+  chartCtx.restore();
+}
+
+
+// ============================================================
+// 8. RULE CHIP BUILDER
+// ============================================================
+
+/** Create one chip element per rule, displayed in the rules grid. */
+function buildRuleChips() {
+  const grid = document.getElementById('rulesGrid');
+  grid.innerHTML = RULES.map((r, i) => `
+    <div class="rule-chip" id="chip-${i}">
+      <span>${r.label} → ${DISEASES[r.d].name.split(' ')[0]}</span>
+      <span class="rule-strength" id="rs-${i}">0.00</span>
+    </div>`
+  ).join('');
+}
+
+/**
+ * Update each chip's firing strength display.
+ * Chips where strength > 0.05 get the .fired class (highlighted).
+ */
+function updateRuleChips(strengths) {
+  strengths.forEach((s, i) => {
+    const chip = document.getElementById('chip-' + i);
+    const rs   = document.getElementById('rs-' + i);
+    rs.textContent = s.toFixed(2);
+    chip.classList.toggle('fired', s > 0.05);
+  });
+}
+
+
+// ============================================================
+// 9. MAIN DIAGNOSIS TRIGGER
+// ============================================================
+
+/**
+ * Read current slider values, run the FIS, and update all UI components.
+ * Called by the "Run Diagnosis" button.
+ */
+function runDiagnosis() {
+  const btn = document.getElementById('diagBtn');
+  btn.classList.add('loading');
+  btn.textContent = 'Computing…';
+
+  // Small timeout so the browser can repaint the loading state before
+  // the (synchronous) FIS computation blocks the main thread.
+  setTimeout(() => {
+
+    const result  = computeFIS(values);
+    const disease = DISEASES[result.bestD];
+
+    // ── Update result card ──
+    document.getElementById('resultIdle').classList.add('hidden');
+    const rc = document.getElementById('resultContent');
+    rc.classList.add('visible');
+
+    const card = document.getElementById('resultCard');
+    card.classList.add('active');
+    card.style.animation = 'pulse 0.6s ease';
+    setTimeout(() => card.style.animation = '', 700);
+
+    document.getElementById('diseaseName').textContent = disease.name;
+    document.getElementById('scoreNum').textContent    = result.crisp.toFixed(2);
+    document.getElementById('diseaseDesc').textContent = DISEASE_DESCS[disease.name];
+
+    // ── Confidence bar (membership value at crisp score → percentage) ──
+    const conf = Math.min(100, Math.round(result.bestV * 100));
+    document.getElementById('confBar').style.width = conf + '%';
+    document.getElementById('confPct').textContent = conf + '%';
+
+    // ── Redraw chart with new aggregated output ──
+    resizeChart();
+    drawChart(result.aggOutput, result.crisp);
+
+    // ── Update rule activation chips ──
+    updateRuleChips(result.ruleStrengths);
+
+    // ── Re-enable button ──
+    btn.classList.remove('loading');
+    btn.innerHTML = `
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+           stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="8"/>
+        <path d="m21 21-4.35-4.35"/>
+      </svg>
+      Run Diagnosis`;
+
+  }, 80);
+}
+
+
+// ============================================================
+// 10. INITIALISATION
+// ============================================================
+
+window.addEventListener('DOMContentLoaded', () => {
+  buildSliders();
+  buildRuleChips();
+  setTimeout(initChart, 60); // wait for layout paint before reading offsetWidth
+});
+
+window.addEventListener('resize', () => {
+  resizeChart();
+  drawChart(null, null); // redraw blank grid at new size
+});
+
+</script>
+</body>
+</html>
